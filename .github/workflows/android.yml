@@ -21,27 +21,18 @@ jobs:
     timeout-minutes: 40
 
     steps:
-      # 1. 获取仓库文件
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. 安装 JDK 17
       - name: Setup JDK 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      # 3. 初始化 Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
-        with:
-          cmdline-tools-version: "15859902"
-          accept-android-sdk-licenses: "true"
-          log-accepted-android-sdk-licenses: "false"
-          packages: "platform-tools"
 
-      # 4. 安装 Android 35 编译环境
       - name: Install Android SDK packages
         run: |
           set -e
@@ -49,77 +40,91 @@ jobs:
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
-
           yes | sdkmanager --licenses
 
-      # 5. 验证 SDK
       - name: Verify Android SDK
         run: |
           set -e
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
           java -version
           sdkmanager --list_installed
-
           test -d "$ANDROID_HOME/platforms/android-35"
           test -d "$ANDROID_HOME/build-tools/35.0.0"
 
-      # 6. 查找并解压 V4 ZIP
-      - name: Extract CCD Classic V4
+      # 自动识别 ZIP 或直接上传的 Android 工程
+      - name: Locate CCD Classic project
         shell: bash
         run: |
           set -euo pipefail
 
-          ZIP_FILE="$(find "$GITHUB_WORKSPACE" \
-            -type f \
-            -iname '*CCDClassic*V4*.zip' \
-            -print -quit)"
+          ROOT="$GITHUB_WORKSPACE"
+          BUILD_ROOT="$RUNNER_TEMP/ccd-build"
+          mkdir -p "$BUILD_ROOT"
 
-          if [ -z "$ZIP_FILE" ]; then
-            echo "::error::找不到 CCDClassic V4 ZIP"
-            echo "请确认 V4 ZIP 已上传到仓库。"
-            find "$GITHUB_WORKSPACE" -maxdepth 4 -type f
-            exit 1
+          PROJECT_DIR=""
+
+          # 优先查找仓库内直接存在的 Android 工程
+          if [ -f "$ROOT/settings.gradle.kts" ] &&
+             [ -f "$ROOT/app/build.gradle.kts" ]; then
+            PROJECT_DIR="$ROOT"
+          else
+            # 兼容 settings.gradle.kts 在子目录中的工程
+            PROJECT_DIR="$(find "$ROOT" \
+              -type f \
+              -name settings.gradle.kts \
+              -not -path '*/.git/*' \
+              -print -quit | xargs -r dirname || true)"
           fi
 
-          echo "找到项目压缩包：$ZIP_FILE"
+          # 如果没有直接工程，则查找 ZIP
+          if [ -z "$PROJECT_DIR" ]; then
+            ZIP_FILE="$(find "$ROOT" \
+              -type f \
+              -iname '*.zip' \
+              -not -path '*/.git/*' \
+              -print -quit || true)"
 
-          mkdir -p "$RUNNER_TEMP/ccd-v4"
-          unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/ccd-v4"
+            if [ -z "$ZIP_FILE" ]; then
+              echo "::error::没有找到 Android 工程或 ZIP 文件"
+              find "$ROOT" -maxdepth 5 -type f | sort
+              exit 1
+            fi
 
-          PROJECT_DIR="$(find "$RUNNER_TEMP/ccd-v4" \
-            -type f \
-            -name settings.gradle.kts \
-            -print -quit | xargs -r dirname)"
+            echo "找到 ZIP：$ZIP_FILE"
+
+            unzip -q "$ZIP_FILE" -d "$BUILD_ROOT"
+
+            PROJECT_DIR="$(find "$BUILD_ROOT" \
+              -type f \
+              -name settings.gradle.kts \
+              -print -quit | xargs -r dirname || true)"
+          fi
 
           if [ -z "$PROJECT_DIR" ]; then
-            echo "::error::ZIP 中没有找到 settings.gradle.kts"
+            echo "::error::找不到 settings.gradle.kts"
             exit 1
           fi
 
           if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "::error::没有找到 app/build.gradle.kts"
+            echo "::error::找不到 app/build.gradle.kts"
             exit 1
           fi
 
           if [ ! -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml" ]; then
-            echo "::error::没有找到 AndroidManifest.xml"
+            echo "::error::找不到 AndroidManifest.xml"
             exit 1
           fi
 
           echo "CCD_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "项目目录：$PROJECT_DIR"
+          echo "成功识别 Android 工程：$PROJECT_DIR"
           find "$PROJECT_DIR" -maxdepth 4 -type f | sort
 
-      # 7. 配置 Gradle
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
           cache-disabled: false
 
-      # 8. 检查 Gradle 和项目配置
       - name: Verify Gradle project
         working-directory: ${{ env.CCD_PROJECT_DIR }}
         run: |
@@ -129,14 +134,12 @@ jobs:
           test -f build.gradle.kts
           test -f app/build.gradle.kts
 
-      # 9. 编译 Debug APK
       - name: Build CCD Classic V4 APK
         working-directory: ${{ env.CCD_PROJECT_DIR }}
         run: |
           set -o pipefail
           gradle --no-daemon --stacktrace assembleDebug
 
-      # 10. 检查 APK
       - name: Verify APK
         shell: bash
         run: |
@@ -147,10 +150,10 @@ jobs:
           APK_FILE="$(find "$CCD_PROJECT_DIR/app/build/outputs/apk/debug" \
             -type f \
             -name '*.apk' \
-            -print -quit)"
+            -print -quit || true)"
 
           if [ -z "$APK_FILE" ]; then
-            echo "::error::编译结束但没有找到 APK"
+            echo "::error::编译成功后没有找到 APK"
             exit 1
           fi
 
@@ -159,7 +162,6 @@ jobs:
 
           ls -lh "$GITHUB_WORKSPACE/apk-output"
 
-      # 11. 上传 APK
       - name: Upload CCD Classic V4 APK
         uses: actions/upload-artifact@v4
         with:
@@ -168,14 +170,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 12. 构建失败时保留诊断信息
       - name: Upload build diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: CCDClassic-V4-Build-Diagnostics
           path: |
-            ${{ runner.temp }}/ccd-v4/**
+            ${{ runner.temp }}/ccd-build/**
+            ${{ github.workspace }}/app/build/reports/**
             ${{ github.workspace }}/apk-output/**
           if-no-files-found: ignore
           retention-days: 7
